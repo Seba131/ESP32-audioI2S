@@ -120,6 +120,10 @@ class Audio {
     bool             setAudioPlayTime(uint16_t sec);
     bool             setTimeOffset(int sec);
     bool             setPinout(uint8_t BCLK, uint8_t LRC, uint8_t DOUT, int8_t MCLK = I2S_GPIO_UNUSED);
+    // PATCH (lokalny - patrz komentarz przy m_i2s_rx_handle): rejestruje DIN
+    // dla wspoldzielonego kanalu RX (ES7210) i udostepnia surowy odczyt probek.
+    bool             setMicDin(uint8_t DIN);
+    int              i2sReadMic(void* dest, size_t lenBytes, size_t* bytesRead, uint32_t timeoutMs);
     bool             pauseResume();
     bool             isRunning() { return m_f_running; }
     void             loop();
@@ -336,6 +340,22 @@ class Audio {
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 
     i2s_chan_handle_t m_i2s_tx_handle = {};
+    // PATCH (lokalny, esp32-S3_RLC-4.2_Radio_Pogoda): pelny dupleks TX+RX na
+    // JEDNYM kontrolerze I2S, zeby ES7210 (mikrofony, RX) mogl dzielic
+    // BCLK/WS z ES8311 (glosnik, TX) bez konfliktu miedzy dwoma oddzielnymi
+    // peryferalami I2S0/I2S1 (ta druga metoda nie dzialala - zero sygnalu
+    // z mikrofonow mimo poprawnej konfiguracji I2C/rejestrow ES7210).
+    // UWAGA: ten plik jest z .pio/libdeps (pobierany przez PlatformIO wg
+    // lib_deps w platformio.ini) - `pio pkg update`/czyszczenie .pio
+    // NADPISZE ten patch czysta wersja biblioteki. Docelowo warto zrobic
+    // wlasny fork repo i wskazac go w platformio.ini, zeby to przetrwalo.
+    i2s_chan_handle_t m_i2s_rx_handle = {};
+    // PATCH (lokalny): setPinout() zapisuje tu ostatnio zastosowany gpio_cfg
+    // (bclk/ws/mclk/dout), zeby setMicDin() mogl go odtworzyc + dolozyc din,
+    // bez powielania parametrow (m_i2s_std_cfg.gpio_cfg NIE jest aktualizowane
+    // przez setPinout() w oryginalnej bibliotece - zostaje na wartosciach
+    // z konstruktora).
+    i2s_std_gpio_config_t m_i2s_gpio_cfg = {};
     i2s_chan_config_t m_i2s_chan_cfg = {}; // stores I2S channel values
     i2s_std_config_t  m_i2s_std_cfg = {};  // stores I2S driver values
 

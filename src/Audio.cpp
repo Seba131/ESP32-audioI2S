@@ -344,7 +344,9 @@ Audio::Audio(uint8_t i2sPort) {
     m_i2s_chan_cfg.auto_clear = true;          // i2s will always send zero automatically if no data to send
     m_i2s_chan_cfg.allow_pd = false;
     m_i2s_chan_cfg.intr_priority = 2;
-    i2s_new_channel(&m_i2s_chan_cfg, &m_i2s_tx_handle, NULL);
+    // PATCH (lokalny): tworzymy RAZEM tx+rx (pelny dupleks na jednym
+    // kontrolerze) zamiast samego tx - patrz komentarz przy m_i2s_rx_handle w Audio.h.
+    i2s_new_channel(&m_i2s_chan_cfg, &m_i2s_tx_handle, &m_i2s_rx_handle);
 
     memset(&m_i2s_std_cfg, 0, sizeof(i2s_std_config_t));
     m_i2s_std_cfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO); // Set to enable bit shift in Philips mode
@@ -360,6 +362,9 @@ Audio::Audio(uint8_t i2sPort) {
     m_i2s_std_cfg.clk_cfg.clk_src = I2S_CLK_SRC_DEFAULT;
     m_i2s_std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_384;
     i2s_channel_init_std_mode(m_i2s_tx_handle, &m_i2s_std_cfg);
+    // PATCH (lokalny): rx_handle musi byc zainicjowany oddzielnie, tym samym
+    // std_cfg (dzieli BCLK/WS/MCLK z tx - to jeden fizyczny kontroler/magistrala).
+    i2s_channel_init_std_mode(m_i2s_rx_handle, &m_i2s_std_cfg);
     m_sampleRate = m_i2s_std_cfg.clk_cfg.sample_rate_hz;
 
     for (int i = 0; i < 3; i++) {
@@ -413,13 +418,18 @@ void Audio::initInBuff() {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 esp_err_t Audio::I2Sstart() {
     zeroI2Sbuff();
-    return i2s_channel_enable(m_i2s_tx_handle);
+    esp_err_t r = i2s_channel_enable(m_i2s_tx_handle);
+    // PATCH (lokalny): rx dzieli ta sama magistrale/zegar - musi byc
+    // wlaczony/wylaczony razem z tx (patrz komentarz przy m_i2s_rx_handle).
+    i2s_channel_enable(m_i2s_rx_handle);
+    return r;
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 esp_err_t Audio::I2Sstop() {
     m_outBuff.clear();                                                  // Clear OutputBuffer
     m_samplesBuff48K.clear();                                           // Clear samplesBuff48K
     std::fill(std::begin(m_inputHistory), std::end(m_inputHistory), 0); // Clear history in samplesBuff48K
+    i2s_channel_disable(m_i2s_rx_handle);   // PATCH (lokalny) - patrz I2Sstart()
     return i2s_channel_disable(m_i2s_tx_handle);
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
@@ -5858,15 +5868,40 @@ bool Audio::setPinout(uint8_t BCLK, uint8_t LRC, uint8_t DOUT, int8_t MCLK) {
 
     i2s_std_gpio_config_t gpio_cfg = {};
     gpio_cfg.bclk = (gpio_num_t)BCLK;
-    gpio_cfg.din = (gpio_num_t)I2S_GPIO_UNUSED;
+    // PATCH (lokalny): zachowaj din, jesli setMicDin() juz je ustawil wczesniej
+    // (kolejnosc wywolan z audio_player.cpp: setPinout() zawsze najpierw).
+    gpio_cfg.din = m_i2s_gpio_cfg.din;
     gpio_cfg.dout = (gpio_num_t)DOUT;
     gpio_cfg.mclk = (gpio_num_t)MCLK;
     gpio_cfg.ws = (gpio_num_t)LRC;
     I2Sstop();
     result = i2s_channel_reconfig_std_gpio(m_i2s_tx_handle, &gpio_cfg);
+    i2s_channel_reconfig_std_gpio(m_i2s_rx_handle, &gpio_cfg);   // PATCH (lokalny)
     I2Sstart();
+    m_i2s_gpio_cfg = gpio_cfg;   // PATCH (lokalny) - patrz setMicDin()
 
     return (result == ESP_OK);
+}
+
+// PATCH (lokalny - patrz komentarz przy m_i2s_rx_handle w Audio.h): dolacza
+// DIN (dane z ES7210) do juz istniejacego, wspoldzielonego BCLK/WS/dout
+// ustawionego przez setPinout(). Wywolywac PO setPinout().
+bool Audio::setMicDin(uint8_t DIN) {
+    i2s_std_gpio_config_t gpio_cfg = m_i2s_gpio_cfg;
+    gpio_cfg.din = (gpio_num_t)DIN;
+    I2Sstop();
+    esp_err_t r1 = i2s_channel_reconfig_std_gpio(m_i2s_tx_handle, &gpio_cfg);
+    esp_err_t r2 = i2s_channel_reconfig_std_gpio(m_i2s_rx_handle, &gpio_cfg);
+    I2Sstart();
+    m_i2s_gpio_cfg = gpio_cfg;
+    return (r1 == ESP_OK && r2 == ESP_OK);
+}
+
+// PATCH (lokalny): surowy odczyt probek z kanalu RX (mikrofony ES7210) -
+// uzywane przez mic_input.cpp zamiast osobnego, niedzialajacego kanalu I2S1.
+int Audio::i2sReadMic(void* dest, size_t lenBytes, size_t* bytesRead, uint32_t timeoutMs) {
+    esp_err_t err = i2s_channel_read(m_i2s_rx_handle, dest, lenBytes, bytesRead, pdMS_TO_TICKS(timeoutMs));
+    return (int)err;
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 uint32_t Audio::getFileSize() { // returns the size of webfile or local file
@@ -6169,6 +6204,15 @@ void Audio::setI2SCommFMT_LSB(bool commFMT) {
 void Audio::reconfigI2S() {
 
     i2s_channel_disable(m_i2s_tx_handle);
+    // PATCH (lokalny - patrz komentarz przy m_i2s_rx_handle w Audio.h): oryginal
+    // rekonfigurowal TYLKO tx_handle. Espressif's wlasny audio_codec_data_i2s.c
+    // (esp_codec_dev) ma wprost komentarz "Set RX clock will not take effect
+    // if in full duplex mode, need update TX clock also" - na ESP32-S3 zegar w
+    // trybie full-duplex jest efektywnie "wlasnoscia" kanalu TX, wiec kanal RX
+    // (mikrofony ES7210) trzeba rekonfigurowac RAZEM z TX przy kazdej zmianie
+    // sample rate/bitow (czyli praktycznie przy kazdej zmianie stacji) - inaczej
+    // RX zostaje z martwym/nieaktualnym zegarem i czyta same zera.
+    i2s_channel_disable(m_i2s_rx_handle);
     if (m_bitsPerSample == 8 || m_bitsPerSample == 16) {
         if (m_f_commFMT) {
             m_i2s_std_cfg.slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
@@ -6176,6 +6220,7 @@ void Audio::reconfigI2S() {
             m_i2s_std_cfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
         }
         i2s_channel_reconfig_std_slot(m_i2s_tx_handle, &m_i2s_std_cfg.slot_cfg);
+        i2s_channel_reconfig_std_slot(m_i2s_rx_handle, &m_i2s_std_cfg.slot_cfg);   // PATCH (lokalny)
     }
 
     if (m_bitsPerSample == 24 || m_bitsPerSample == 32) {
@@ -6185,12 +6230,15 @@ void Audio::reconfigI2S() {
             m_i2s_std_cfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO);
         }
         i2s_channel_reconfig_std_slot(m_i2s_tx_handle, &m_i2s_std_cfg.slot_cfg);
+        i2s_channel_reconfig_std_slot(m_i2s_rx_handle, &m_i2s_std_cfg.slot_cfg);   // PATCH (lokalny)
     }
 
     m_resampleRatio = (float)m_sampleRate / 48000.0f;
     m_i2s_std_cfg.clk_cfg.sample_rate_hz = m_sampleRate;
     i2s_channel_reconfig_std_clock(m_i2s_tx_handle, &m_i2s_std_cfg.clk_cfg);
+    i2s_channel_reconfig_std_clock(m_i2s_rx_handle, &m_i2s_std_cfg.clk_cfg);   // PATCH (lokalny)
     i2s_channel_enable(m_i2s_tx_handle);
+    i2s_channel_enable(m_i2s_rx_handle);   // PATCH (lokalny)
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::computeVUlevel(int16_t sample[2]) {
