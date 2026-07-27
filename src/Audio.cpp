@@ -348,24 +348,46 @@ Audio::Audio(uint8_t i2sPort) {
     // kontrolerze) zamiast samego tx - patrz komentarz przy m_i2s_rx_handle w Audio.h.
     i2s_new_channel(&m_i2s_chan_cfg, &m_i2s_tx_handle, &m_i2s_rx_handle);
 
-    memset(&m_i2s_std_cfg, 0, sizeof(i2s_std_config_t));
-    m_i2s_std_cfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO); // Set to enable bit shift in Philips mode
-    m_i2s_std_cfg.gpio_cfg.bclk = I2S_GPIO_UNUSED;                                                                // BCLK, Assignment in setPinout()
-    m_i2s_std_cfg.gpio_cfg.din = I2S_GPIO_UNUSED;                                                                 // not used
-    m_i2s_std_cfg.gpio_cfg.dout = I2S_GPIO_UNUSED;                                                                // DOUT, Assignment in setPinout()
-    m_i2s_std_cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;                                                                // MCLK, Assignment in setPinout()
-    m_i2s_std_cfg.gpio_cfg.ws = I2S_GPIO_UNUSED;                                                                  // LRC,  Assignment in setPinout()
-    m_i2s_std_cfg.gpio_cfg.invert_flags.mclk_inv = false;
-    m_i2s_std_cfg.gpio_cfg.invert_flags.bclk_inv = false;
-    m_i2s_std_cfg.gpio_cfg.invert_flags.ws_inv = false;
-    m_i2s_std_cfg.clk_cfg.sample_rate_hz = 48000;
-    m_i2s_std_cfg.clk_cfg.clk_src = I2S_CLK_SRC_DEFAULT;
-    m_i2s_std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_384;
-    i2s_channel_init_std_mode(m_i2s_tx_handle, &m_i2s_std_cfg);
-    // PATCH (lokalny): rx_handle musi byc zainicjowany oddzielnie, tym samym
-    // std_cfg (dzieli BCLK/WS/MCLK z tx - to jeden fizyczny kontroler/magistrala).
-    i2s_channel_init_std_mode(m_i2s_rx_handle, &m_i2s_std_cfg);
-    m_sampleRate = m_i2s_std_cfg.clk_cfg.sample_rate_hz;
+    // PATCH (lokalny, TDM): wspoldzielona magistrala TX(ES8311)/RX(ES7210) w
+    // ramce TDM 4-slotowej/32-bitowej, jak w oficjalnym firmware Waveshare dla
+    // tej plytki (S3_RLCD_4_2, codec_init.c). TX dostaje skip_mask=true na
+    // slot0/1 - do ES8311 nadal trafiaja dokladnie te same bajty co w trybie
+    // STD, wiec odtwarzanie nie powinno sie zmienic. RX nasluchuje wszystkich
+    // 4 slotow (docelowe wycinanie wlasciwego slotu robi mic_input.cpp na
+    // podstawie hexdumpa - patrz DIAG_MIC_HEXDUMP w projekcie).
+    i2s_tdm_slot_mask_t txSlotMask = (i2s_tdm_slot_mask_t)(I2S_TDM_SLOT0 | I2S_TDM_SLOT1);
+    i2s_tdm_slot_mask_t rxSlotMask = (i2s_tdm_slot_mask_t)(I2S_TDM_SLOT0 | I2S_TDM_SLOT1 | I2S_TDM_SLOT2 | I2S_TDM_SLOT3);
+
+    memset(&m_i2s_tdm_cfg_tx, 0, sizeof(i2s_tdm_config_t));
+    m_i2s_tdm_cfg_tx.slot_cfg = I2S_TDM_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO, txSlotMask);
+    m_i2s_tdm_cfg_tx.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT; // fizyczna szerokosc slotu na magistrali (stala, jak Waveshare)
+    m_i2s_tdm_cfg_tx.slot_cfg.total_slot     = 4;
+    m_i2s_tdm_cfg_tx.slot_cfg.skip_mask      = true; // TX wypelnia tylko slot0/1 - reszta ciszy
+    m_i2s_tdm_cfg_tx.gpio_cfg.bclk = I2S_GPIO_UNUSED;                                                            // BCLK, Assignment in setPinout()
+    m_i2s_tdm_cfg_tx.gpio_cfg.din = I2S_GPIO_UNUSED;                                                             // not used
+    m_i2s_tdm_cfg_tx.gpio_cfg.dout = I2S_GPIO_UNUSED;                                                            // DOUT, Assignment in setPinout()
+    m_i2s_tdm_cfg_tx.gpio_cfg.mclk = I2S_GPIO_UNUSED;                                                            // MCLK, Assignment in setPinout()
+    m_i2s_tdm_cfg_tx.gpio_cfg.ws = I2S_GPIO_UNUSED;                                                              // LRC,  Assignment in setPinout()
+    m_i2s_tdm_cfg_tx.gpio_cfg.invert_flags.mclk_inv = false;
+    m_i2s_tdm_cfg_tx.gpio_cfg.invert_flags.bclk_inv = false;
+    m_i2s_tdm_cfg_tx.gpio_cfg.invert_flags.ws_inv = false;
+    m_i2s_tdm_cfg_tx.clk_cfg.sample_rate_hz = 48000;
+    m_i2s_tdm_cfg_tx.clk_cfg.clk_src = I2S_CLK_SRC_DEFAULT;
+    m_i2s_tdm_cfg_tx.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_384;
+    i2s_channel_init_tdm_mode(m_i2s_tx_handle, &m_i2s_tdm_cfg_tx);
+
+    // PATCH (lokalny): rx_handle - ta sama fizyczna ramka (total_slot/slot_bit_width/
+    // clk_cfg musza sie zgadzac, bo to jedna magistrala), ale wlasny slot_mask
+    // (wszystkie 4 sloty) i skip_mask=false, bo tu wlasnie szukamy danych ES7210.
+    m_i2s_tdm_cfg_rx = m_i2s_tdm_cfg_tx;
+    m_i2s_tdm_cfg_rx.slot_cfg.slot_mask = rxSlotMask;
+    m_i2s_tdm_cfg_rx.slot_cfg.skip_mask = false;
+    // ES7210 ma wlasny, staly format slowa (16-bit, ustawiany w es7210_mic.cpp,
+    // REG11) niezalezny od tego co aktualnie gra strumien - trzymamy to na
+    // sztywno, zamiast podazac za m_bitsPerSample jak przy TX (patrz reconfigI2S()).
+    m_i2s_tdm_cfg_rx.slot_cfg.data_bit_width = I2S_DATA_BIT_WIDTH_16BIT;
+    i2s_channel_init_tdm_mode(m_i2s_rx_handle, &m_i2s_tdm_cfg_rx);
+    m_sampleRate = m_i2s_tdm_cfg_tx.clk_cfg.sample_rate_hz;
 
     for (int i = 0; i < 3; i++) {
         m_filter[i].a0 = 1;
@@ -5866,7 +5888,7 @@ bool Audio::setPinout(uint8_t BCLK, uint8_t LRC, uint8_t DOUT, int8_t MCLK) {
     trim(audioI2SVers);
     info(*this, evt_info, "audioI2S %s", audioI2SVers);
 
-    i2s_std_gpio_config_t gpio_cfg = {};
+    i2s_tdm_gpio_config_t gpio_cfg = {};
     gpio_cfg.bclk = (gpio_num_t)BCLK;
     // PATCH (lokalny): zachowaj din, jesli setMicDin() juz je ustawil wczesniej
     // (kolejnosc wywolan z audio_player.cpp: setPinout() zawsze najpierw).
@@ -5875,8 +5897,8 @@ bool Audio::setPinout(uint8_t BCLK, uint8_t LRC, uint8_t DOUT, int8_t MCLK) {
     gpio_cfg.mclk = (gpio_num_t)MCLK;
     gpio_cfg.ws = (gpio_num_t)LRC;
     I2Sstop();
-    result = i2s_channel_reconfig_std_gpio(m_i2s_tx_handle, &gpio_cfg);
-    i2s_channel_reconfig_std_gpio(m_i2s_rx_handle, &gpio_cfg);   // PATCH (lokalny)
+    result = i2s_channel_reconfig_tdm_gpio(m_i2s_tx_handle, &gpio_cfg);
+    i2s_channel_reconfig_tdm_gpio(m_i2s_rx_handle, &gpio_cfg);   // PATCH (lokalny)
     I2Sstart();
     m_i2s_gpio_cfg = gpio_cfg;   // PATCH (lokalny) - patrz setMicDin()
 
@@ -5887,11 +5909,11 @@ bool Audio::setPinout(uint8_t BCLK, uint8_t LRC, uint8_t DOUT, int8_t MCLK) {
 // DIN (dane z ES7210) do juz istniejacego, wspoldzielonego BCLK/WS/dout
 // ustawionego przez setPinout(). Wywolywac PO setPinout().
 bool Audio::setMicDin(uint8_t DIN) {
-    i2s_std_gpio_config_t gpio_cfg = m_i2s_gpio_cfg;
+    i2s_tdm_gpio_config_t gpio_cfg = m_i2s_gpio_cfg;
     gpio_cfg.din = (gpio_num_t)DIN;
     I2Sstop();
-    esp_err_t r1 = i2s_channel_reconfig_std_gpio(m_i2s_tx_handle, &gpio_cfg);
-    esp_err_t r2 = i2s_channel_reconfig_std_gpio(m_i2s_rx_handle, &gpio_cfg);
+    esp_err_t r1 = i2s_channel_reconfig_tdm_gpio(m_i2s_tx_handle, &gpio_cfg);
+    esp_err_t r2 = i2s_channel_reconfig_tdm_gpio(m_i2s_rx_handle, &gpio_cfg);
     I2Sstart();
     m_i2s_gpio_cfg = gpio_cfg;
     return (r1 == ESP_OK && r2 == ESP_OK);
@@ -6213,30 +6235,52 @@ void Audio::reconfigI2S() {
     // sample rate/bitow (czyli praktycznie przy kazdej zmianie stacji) - inaczej
     // RX zostaje z martwym/nieaktualnym zegarem i czyta same zera.
     i2s_channel_disable(m_i2s_rx_handle);
+    // PATCH (lokalny, TDM): TX podaza za m_bitsPerSample jak w oryginale
+    // (zmienia sie tylko data_bit_width - slot_bit_width=32/total_slot=4/
+    // skip_mask/slot_mask zostaja stale, ustawione w konstruktorze). RX
+    // (ES7210) ma WLASNY, staly format slowa (16-bit - patrz REG11 w
+    // es7210_mic.cpp) niezalezny od strumienia, wiec jego data_bit_width
+    // NIE podaza za m_bitsPerSample - tylko slot_mask/skip_mask (juz ustawione
+    // w konstruktorze) sa zachowywane przez kopiowanie calego slot_cfg.
+    i2s_tdm_slot_mask_t txSlotMaskNow  = m_i2s_tdm_cfg_tx.slot_cfg.slot_mask;
+    i2s_tdm_slot_mask_t rxSlotMaskNow  = m_i2s_tdm_cfg_rx.slot_cfg.slot_mask;
     if (m_bitsPerSample == 8 || m_bitsPerSample == 16) {
         if (m_f_commFMT) {
-            m_i2s_std_cfg.slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+            m_i2s_tdm_cfg_tx.slot_cfg = I2S_TDM_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO, txSlotMaskNow);
         } else {
-            m_i2s_std_cfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+            m_i2s_tdm_cfg_tx.slot_cfg = I2S_TDM_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO, txSlotMaskNow);
         }
-        i2s_channel_reconfig_std_slot(m_i2s_tx_handle, &m_i2s_std_cfg.slot_cfg);
-        i2s_channel_reconfig_std_slot(m_i2s_rx_handle, &m_i2s_std_cfg.slot_cfg);   // PATCH (lokalny)
+        m_i2s_tdm_cfg_tx.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
+        m_i2s_tdm_cfg_tx.slot_cfg.total_slot     = 4;
+        m_i2s_tdm_cfg_tx.slot_cfg.skip_mask       = true;
+        i2s_channel_reconfig_tdm_slot(m_i2s_tx_handle, &m_i2s_tdm_cfg_tx.slot_cfg);
     }
 
     if (m_bitsPerSample == 24 || m_bitsPerSample == 32) {
         if (m_f_commFMT) {
-            m_i2s_std_cfg.slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO);
+            m_i2s_tdm_cfg_tx.slot_cfg = I2S_TDM_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO, txSlotMaskNow);
         } else {
-            m_i2s_std_cfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO);
+            m_i2s_tdm_cfg_tx.slot_cfg = I2S_TDM_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO, txSlotMaskNow);
         }
-        i2s_channel_reconfig_std_slot(m_i2s_tx_handle, &m_i2s_std_cfg.slot_cfg);
-        i2s_channel_reconfig_std_slot(m_i2s_rx_handle, &m_i2s_std_cfg.slot_cfg);   // PATCH (lokalny)
+        m_i2s_tdm_cfg_tx.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
+        m_i2s_tdm_cfg_tx.slot_cfg.total_slot     = 4;
+        m_i2s_tdm_cfg_tx.slot_cfg.skip_mask       = true;
+        i2s_channel_reconfig_tdm_slot(m_i2s_tx_handle, &m_i2s_tdm_cfg_tx.slot_cfg);
     }
+    // RX: slot format ES7210 (16-bit) NIE zmienia sie ze strumieniem - tylko
+    // upewniamy sie, ze fizyczna rama (slot_bit_width/total_slot) i wlasny
+    // slot_mask/skip_mask sa nadal poprawne po ew. zmianie wskazanej wyzej.
+    m_i2s_tdm_cfg_rx.slot_cfg = I2S_TDM_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO, rxSlotMaskNow);
+    m_i2s_tdm_cfg_rx.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
+    m_i2s_tdm_cfg_rx.slot_cfg.total_slot     = 4;
+    m_i2s_tdm_cfg_rx.slot_cfg.skip_mask       = false;
+    i2s_channel_reconfig_tdm_slot(m_i2s_rx_handle, &m_i2s_tdm_cfg_rx.slot_cfg);
 
     m_resampleRatio = (float)m_sampleRate / 48000.0f;
-    m_i2s_std_cfg.clk_cfg.sample_rate_hz = m_sampleRate;
-    i2s_channel_reconfig_std_clock(m_i2s_tx_handle, &m_i2s_std_cfg.clk_cfg);
-    i2s_channel_reconfig_std_clock(m_i2s_rx_handle, &m_i2s_std_cfg.clk_cfg);   // PATCH (lokalny)
+    m_i2s_tdm_cfg_tx.clk_cfg.sample_rate_hz = m_sampleRate;
+    m_i2s_tdm_cfg_rx.clk_cfg.sample_rate_hz = m_sampleRate;
+    i2s_channel_reconfig_tdm_clock(m_i2s_tx_handle, &m_i2s_tdm_cfg_tx.clk_cfg);
+    i2s_channel_reconfig_tdm_clock(m_i2s_rx_handle, &m_i2s_tdm_cfg_rx.clk_cfg);   // PATCH (lokalny) - patrz komentarz na poczatku funkcji
     i2s_channel_enable(m_i2s_tx_handle);
     i2s_channel_enable(m_i2s_rx_handle);   // PATCH (lokalny)
 }

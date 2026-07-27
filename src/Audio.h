@@ -23,6 +23,7 @@
 #include <codecvt>
 #include <deque>
 #include <driver/i2s_std.h>
+#include <driver/i2s_tdm.h>
 #include <esp32-hal-log.h>
 #include <functional>
 #include <libb64/cencode.h>
@@ -345,19 +346,26 @@ class Audio {
     // BCLK/WS z ES8311 (glosnik, TX) bez konfliktu miedzy dwoma oddzielnymi
     // peryferalami I2S0/I2S1 (ta druga metoda nie dzialala - zero sygnalu
     // z mikrofonow mimo poprawnej konfiguracji I2C/rejestrow ES7210).
-    // UWAGA: ten plik jest z .pio/libdeps (pobierany przez PlatformIO wg
-    // lib_deps w platformio.ini) - `pio pkg update`/czyszczenie .pio
-    // NADPISZE ten patch czysta wersja biblioteki. Docelowo warto zrobic
-    // wlasny fork repo i wskazac go w platformio.ini, zeby to przetrwalo.
+    // Zyje teraz na forku (Seba131/ESP32-audioI2S, branch mic-duplex-patch-base)
+    // wskazanym w platformio.ini - przetrwa pio pkg update/czyszczenie .pio.
     i2s_chan_handle_t m_i2s_rx_handle = {};
     // PATCH (lokalny): setPinout() zapisuje tu ostatnio zastosowany gpio_cfg
     // (bclk/ws/mclk/dout), zeby setMicDin() mogl go odtworzyc + dolozyc din,
-    // bez powielania parametrow (m_i2s_std_cfg.gpio_cfg NIE jest aktualizowane
-    // przez setPinout() w oryginalnej bibliotece - zostaje na wartosciach
-    // z konstruktora).
-    i2s_std_gpio_config_t m_i2s_gpio_cfg = {};
+    // bez powielania parametrow (m_i2s_tdm_cfg_tx/rx.gpio_cfg NIE sa
+    // aktualizowane przez setPinout() w oryginalnej bibliotece - zostaja na
+    // wartosciach z konstruktora).
+    i2s_tdm_gpio_config_t m_i2s_gpio_cfg = {};
     i2s_chan_config_t m_i2s_chan_cfg = {}; // stores I2S channel values
-    i2s_std_config_t  m_i2s_std_cfg = {};  // stores I2S driver values
+    // PATCH (lokalny, TDM): magistrala dzielona miedzy TX (ES8311) i RX
+    // (ES7210) biegnie teraz w ramce TDM 4-slotowej/32-bitowej (jak w
+    // oficjalnym firmware Waveshare dla tej plytki - S3_RLCD_4_2), zamiast
+    // plaskiego STD/Philips 2-slot. ES7210 w tej ramce potrzebuje szerszego
+    // okna slotu niz nasz poprzedni STD-2-slot pozwalal odczytac - stad
+    // dwie oddzielne konfiguracje (TX uzywa tylko slot0/1 z skip_mask, zeby
+    // bajty trafiajace do ES8311 sie NIE zmienily; RX nasluchuje wszystkich
+    // 4 slotow, zeby ustalic ktory faktycznie niesie dane mikrofonu).
+    i2s_tdm_config_t m_i2s_tdm_cfg_tx = {}; // stores I2S driver values (TX/ES8311)
+    i2s_tdm_config_t m_i2s_tdm_cfg_rx = {}; // stores I2S driver values (RX/ES7210)
 
 #pragma GCC diagnostic pop
 
