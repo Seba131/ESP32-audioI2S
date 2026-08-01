@@ -152,6 +152,18 @@ class Audio {
     bool             connecttospeech(const char* speech, const char* lang);
     bool             connecttoFS(fs::FS& fs, const char* path, int32_t fileStartTime = -1);
     void             setConnectionTimeout(uint16_t timeout_ms, uint16_t timeout_ms_ssl);
+    // Patch (stability-patches, 02.08.2026): setConnectionTimeout() above only
+    // bounds the INITIAL TCP connect and per-write/read stall detection
+    // (NetworkClientSecure::_timeout / sslclient->socket_timeout). The actual
+    // TLS/mbedTLS handshake loop (ssl_starttls_handshake() in ssl_client.cpp)
+    // is bounded by a SEPARATE field, sslclient->handshake_timeout, hardcoded
+    // to 120000 ms in NetworkClientSecure's constructor and never exposed
+    // through Audio's public API - so a station whose TCP connect succeeds but
+    // whose TLS handshake stalls (common on flaky/partially-broken networks)
+    // could block the audio task for up to 2 minutes with no way for the
+    // embedder to shorten it. This wraps the existing (but private-member-only
+    // reachable) NetworkClientSecure::setHandshakeTimeout(seconds).
+    void             setSslHandshakeTimeoutSec(uint16_t timeout_sec) { clientsecure.setHandshakeTimeout(timeout_sec); }
     bool             setAudioPlayTime(uint16_t sec);
     bool             setTimeOffset(int sec);
     bool             setPinout(uint8_t BCLK, uint8_t LRC, uint8_t DOUT, int8_t MCLK = I2S_GPIO_UNUSED);
